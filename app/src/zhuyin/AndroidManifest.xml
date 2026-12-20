@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 注音鍵盤（給家人、可發布）：不借辨識給別的 App、不讓系統備份打字資料 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <permission
+        android:name="com.jjptt.permission.LOCAL_ASR"
+        tools:node="remove" />
+    <application
+        android:allowBackup="false"
+        tools:replace="android:allowBackup">
+        <provider
+            android:name=".provider.LocalAsrProvider"
+            android:authorities="${applicationId}.localasr"
+            tools:node="remove" />
+        <!-- 中英文語音模型下載完，App 沒開著也會檢查、啟用 -->
+        <receiver
+            android:name=".ime.keyboard.VoiceModel$DoneReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.DOWNLOAD_COMPLETE" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
