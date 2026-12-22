@@ -29,6 +29,7 @@ speller:
     __patch:
       - zhuyin:/pinyin_to_zhuyin
       - zhuyin:/abbreviation
+      - zhuyin:/free_order_toned
       - zhuyin:/keymap_bopomofo
 
 translator:

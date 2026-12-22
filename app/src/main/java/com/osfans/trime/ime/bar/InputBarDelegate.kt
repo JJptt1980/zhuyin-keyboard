@@ -85,15 +85,27 @@ class InputBarDelegate(override val di: DI) :
     private var clipboardTimeoutJob: Job? = null
 
     private var isClipboardFresh: Boolean = false
+
+    // 12-22 使用者：按叉收掉的那一筆，又自己跳回來（Mac 同步傳回、補看、編輯都會再通知一次）。
+    // 記住按掉或貼上過的內容，同樣的字不再顯示，要複製別的東西才會再出現。
+    private var dismissedClipText: String? = null
     private var isInlineSuggestionPresent: Boolean = false
 
     @Keep
     private val onClipboardUpdateListener = ClipboardHelper.OnClipboardUpdateListener {
-        if (!clipboardSuggestion) return@OnClipboardUpdateListener
+        if (!clipboardSuggestion) {
+            com.osfans.trime.ime.core.DiagLog.log("clip 建議關著")
+            return@OnClipboardUpdateListener
+        }
+        com.osfans.trime.ime.core.DiagLog.log("clip 顯示建議 $clipboardSuggestionTimeout 秒")
         service.lifecycleScope.launch {
             if (it.text.isNullOrEmpty()) {
                 isClipboardFresh = false
+            } else if (it.text == dismissedClipText) {
+                com.osfans.trime.ime.core.DiagLog.log("clip 同一筆已經按掉或貼過，不再顯示")
+                return@launch
             } else {
+                dismissedClipText = null
                 alwaysUi.clipboardUi.text.text = it.text.take(42)
                 isClipboardFresh = true
                 launchClipboardTimeoutJob()
@@ -109,6 +121,7 @@ class InputBarDelegate(override val di: DI) :
         if (timeout < 0L) return
         clipboardTimeoutJob = service.lifecycleScope.launch {
             delay(timeout)
+            com.osfans.trime.ime.core.DiagLog.log("clip 建議時間到，收起")
             isClipboardFresh = false
             clipboardTimeoutJob = null
             evalAlwaysUiState()
@@ -168,6 +181,7 @@ class InputBarDelegate(override val di: DI) :
     }
 
     private fun dismissClipboardSuggestion() {
+        if (isClipboardFresh) dismissedClipText = ClipboardHelper.lastBean?.text
         clipboardTimeoutJob?.cancel()
         clipboardTimeoutJob = null
         isClipboardFresh = false
@@ -318,6 +332,7 @@ class InputBarDelegate(override val di: DI) :
     }
 
     override fun onStartInput(info: EditorInfo) {
+        com.osfans.trime.ime.core.DiagLog.log("clip 鍵盤開始輸入 建議中=$isClipboardFresh 設定=$clipboardSuggestion/${clipboardSuggestionTimeout}秒")
         if (clipboardSuggestion && clipboardSuggestionTimeout > 0) {
             ClipboardHelper.catchUpRecentClip(clipboardSuggestionTimeout * 1000L)
         }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 12-22 App 內更新：併進自己用的版本和注音鍵盤，不併進同文的正式版 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
+    <application>
+        <receiver
+            android:name="com.osfans.trime.ui.main.AppUpdater$ResultReceiver"
+            android:exported="false" />
+    </application>
+</manifest>

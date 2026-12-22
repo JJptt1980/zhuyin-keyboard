@@ -41,6 +41,16 @@ abbreviation:
     - abbrev/^([A-Za-z]+)\d$/$1/
     - abbrev/^([bpmfdtnlgkhjqxZCSrzcs]).+(\d)$/$1$2/
 
+# 不照順序也能打（ㄧㄋˇ＝你），只認有打聲調的音，要放在 abbreviation 後面。
+# 不打聲調時不能認：ㄨㄛㄕ 會分不出是「我是」還是「說」。
+# 用 abbrev 不用 derive：優先順序較低，不會把「ㄨㄛㄕˋ＝我是」整個蓋掉。
+free_order_toned:
+  __append:
+    - abbrev/([bpmfdtnlgkhjqxZCSrzcs])([iuv])(.*\d)$/$2$1$3/
+    - abbrev/([iuv])([aoeEAIOUMNKGR])(.*\d)$/$2$1$3/
+    - abbrev/([bpmfdtnlgkhjqxZCSrzcs])([aoeEAIOUMNKGR])(.*\d)$/$2$1$3/
+    - abbrev/([bpmfdtnlgkhjqxZCSrzcs])([iuv])(.*\d)$/$2$1$3/
+
 keymap_bopomofo:
   __append:
     - 'xlit|bpmfdtnlgkhjqxZCSrzcsiuvaoeEAIOUMNKGR12345|1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/- 6347|'

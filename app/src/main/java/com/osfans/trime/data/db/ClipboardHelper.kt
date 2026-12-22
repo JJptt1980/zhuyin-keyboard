@@ -94,6 +94,7 @@ object ClipboardHelper :
 
     private fun updateLastBean(bean: DatabaseBean) {
         lastBean = bean
+        com.osfans.trime.ime.core.DiagLog.log("clip 通知鍵盤 listeners=${onUpdateListeners.size}")
         onUpdateListeners.forEach { it.onUpdate(bean) }
     }
 
@@ -128,7 +129,8 @@ object ClipboardHelper :
         text: String,
     ) {
         lastBean?.let {
-            if (id == it.id) updateLastBean(it.copy(text = text))
+            // 編輯內容不算重新複製，不通知鍵盤（不然剪貼簿建議會又跳出來）
+            if (id == it.id) lastBean = it.copy(text = text)
         }
         clbDao.updateText(id, text)
     }
@@ -149,8 +151,9 @@ object ClipboardHelper :
 
     private var lastClipTimestamp = -1L
     private var lastClipHash = 0
+    private var lastHandledAt = 0L
 
-    /**
+    /*
      * 此方法设置监听剪贴板变化，如有新的剪贴内容，就启动选定的剪贴板管理器
      *
      * - [compareRules] 比较规则。每次通知剪贴板管理器，都会保存 ClipBoardCompare 处理过的 string。
@@ -158,6 +161,7 @@ object ClipboardHelper :
      *
      * - [outputRules] 输出规则。如果剪贴板内容与规则匹配，则不通知剪贴板管理器。
      */
+
     /**
      * 12-19 使用者：「複製後隔兩三秒切到輸入法，出現的是候選字，不是剪貼簿」。
      * 同文在背景被系統暫停／關掉時會漏收剪貼簿變更通知；鍵盤出現時自己再看一次，
@@ -165,17 +169,33 @@ object ClipboardHelper :
      */
     fun catchUpRecentClip(maxAgeMs: Long) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val clip = runCatching { clipboardManager.primaryClip }.getOrNull() ?: return
+        val clip = runCatching { clipboardManager.primaryClip }.getOrNull()
+        if (clip == null) {
+            com.osfans.trime.ime.core.DiagLog.log("clip 補看：讀不到剪貼簿")
+            return
+        }
         val timestamp = clip.description.timestamp
-        if (timestamp == lastClipTimestamp) return
         val age = System.currentTimeMillis() - timestamp
-        if (age < 0 || age > maxAgeMs) return
+        if (timestamp == lastClipTimestamp) {
+            com.osfans.trime.ime.core.DiagLog.log("clip 補看：${age / 1000} 秒前那筆已處理過")
+            return
+        }
+        if (age < 0 || age > maxAgeMs) {
+            com.osfans.trime.ime.core.DiagLog.log("clip 補看：${age / 1000} 秒前複製，超過 ${maxAgeMs / 1000} 秒不顯示")
+            return
+        }
+        com.osfans.trime.ime.core.DiagLog.log("clip 補看：漏收 ${age / 1000} 秒前的複製，補上")
         Timber.i("clipboard catch-up: missed change %d ms ago", age)
         onPrimaryClipChanged()
     }
 
     override fun onPrimaryClipChanged() {
-        val clip = clipboardManager.primaryClip ?: return
+        val clip = clipboardManager.primaryClip
+        if (clip == null) {
+            com.osfans.trime.ime.core.DiagLog.log("clip 收到變更但讀不到內容")
+            return
+        }
+        com.osfans.trime.ime.core.DiagLog.log("clip 收到變更")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val timestamp = clip.description.timestamp
             if (timestamp == lastClipTimestamp) return
@@ -190,12 +210,23 @@ object ClipboardHelper :
         launch {
             mutex.withLock {
                 val bean = DatabaseBean.fromClipData(clip) ?: return@withLock
-                if (bean.text.isNullOrBlank()) return@withLock
+                if (bean.text.isNullOrBlank()) {
+                    com.osfans.trime.ime.core.DiagLog.log("clip 不是文字或空白，不顯示")
+                    return@withLock
+                }
                 if (bean.text.matchesAny(outputRules) ||
                     bean.text.removeRegexSet(compareRules).isEmpty()
                 ) {
+                    com.osfans.trime.ime.core.DiagLog.log("clip 符合排除規則，不顯示")
                     return@withLock
                 }
+                // 12-22：同一段字被反覆寫回剪貼簿（Mac／vivo 同步來回）時，60 秒內不當成新複製
+                val now = System.currentTimeMillis()
+                if (bean.text == lastBean?.text && now - lastHandledAt < 60_000L) {
+                    lastHandledAt = now
+                    return@withLock
+                }
+                lastHandledAt = now
                 ClipSync.onLocalCopy(bean.text) // 12-16 手機複製 → 同步到 Mac
                 try {
                     clbDao.find(bean.text)?.let {

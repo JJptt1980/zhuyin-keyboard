@@ -18,8 +18,8 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
-val zhuyinVersion = "1.0.0"
-val zhuyinVersionCode = 10000
+val zhuyinVersion = "1.1.0"
+val zhuyinVersionCode = 10100
 
 android {
     namespace = "com.osfans.trime"
@@ -30,16 +30,20 @@ android {
         applicationId = "com.osfans.trime"
         minSdk = 21
         targetSdk = 37
-        versionCode = 20261101
+        // 12-22 隔空更新靠版本編號分新舊：每次編譯自動變大（1970 年起的分鐘數，比舊的 20261101 大）
+        versionCode = (System.currentTimeMillis() / 60_000).toInt()
         versionName = "3.3.13"
 
         multiDexEnabled = true
         // 12-20 跨裝置互傳（剪貼簿、語音送 Mac）：自己用的版本預設開；注音版預設關、不帶任何位址
         buildConfigField("boolean", "ZHUYIN", "false")
         // 位址放 local.properties 的 mac.host，不進 git
-        val macHost = Properties().apply {
+        val localProps = Properties().apply {
             rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
-        }.getProperty("mac.host", "")
+        }
+        val macHost = localProps.getProperty("mac.host", "")
+        // 12-22 App 內更新的清單網址（逗號分隔），一樣放 local.properties；公開的注音鍵盤在下面換成 GitHub
+        buildConfigField("String", "UPDATE_URLS", "\"${localProps.getProperty("update.urls", "")}\"")
         buildConfigField("String", "MAC_HOST", "\"$macHost\"")
         buildConfigField("String", "BUILDER", "\"${project.builder}\"")
         buildConfigField("long", "BUILD_TIMESTAMP", project.buildTimestamp)
@@ -92,6 +96,7 @@ android {
             matchingFallbacks += listOf("debug", "release")
             buildConfigField("boolean", "ZHUYIN", "true")
             buildConfigField("String", "MAC_HOST", "\"\"")
+            if (!project.hasProperty("family")) buildConfigField("String", "UPDATE_URLS", "\"https://github.com/JJptt1980/zhuyin-keyboard/releases/latest/download/update.json\"")
             buildConfigField("String", "BUILD_GIT_REPO", "\"https://github.com/JJptt1980/zhuyin-keyboard\"")
             buildConfigField("String", "BUILD_VERSION_NAME", "\"$zhuyinVersion\"")
             resValue("string", "trime_app_name", "注音鍵盤")
@@ -147,7 +152,17 @@ android {
 
 // 注音鍵盤用自己的代號和版本號，可以跟同文、舊的家人測試版並存
 androidComponents {
+    // App 內更新要的權限；連家裡網路的那個只給自己用的版本和家人版
+    onVariants { v ->
+        val own = v.buildType == "debug" || (v.buildType == "zhuyin" && project.hasProperty("family"))
+        if (own || v.buildType == "zhuyin") v.sources.manifests.addStaticManifestFile("src/selfupdate/AndroidManifest.xml")
+        if (own) v.sources.manifests.addStaticManifestFile("src/selfupdate/lan/AndroidManifest.xml")
+        // 公開版的語音只用 Breeze，沒用到的 Qwen 執行檔不放進去
+        if (v.buildType == "zhuyin" && !own) v.packaging.jniLibs.excludes.add("**/libqwencli*.so")
+    }
     onVariants(selector().withBuildType("zhuyin")) { v ->
+        // -Pfamily：家人手機上的舊代號（com.osfans.trime.zhuyin），直接更新、設定和模型都留著
+        if (project.hasProperty("family")) return@onVariants
         v.applicationId.set("com.jjptt.zhuyin")
         v.outputs.forEach {
             it.versionName.set(zhuyinVersion)
@@ -155,6 +170,16 @@ androidComponents {
         }
     }
 }
+
+// 注音版的檔案清單每次打包重做，主程式新增的資料檔才會解到手機上
+val zhuyinChecksums = tasks.register<Exec>("zhuyinChecksums") {
+    dependsOn("generateDataChecksums")
+    commandLine("python3", rootProject.file("tools/zhuyin-assets.py").path, "--list-only")
+    outputs.file("src/zhuyin/assets/checksums.json") // 沒登記的話 Gradle 會拿舊的去打包
+    outputs.upToDateWhen { false }
+}
+tasks.matching { it.name != "zhuyinChecksums" && ("ZhuyinAssets" in it.name || "ZhuyinLint" in it.name || "lintVitalAnalyzeZhuyin" in it.name) }
+    .configureEach { dependsOn(zhuyinChecksums) }
 
 aboutLibraries {
     collect {

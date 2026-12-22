@@ -31,8 +31,7 @@ import kotlin.concurrent.thread
  */
 object ClipSync {
     /** 互傳沒開＝null，收送都不做 */
-    private fun clipUrl(): String? =
-        AppPrefs.defaultInstance().advanced.shareHostOrNull()?.let { "http://$it:8798/clip" }
+    private fun clipUrl(): String? = AppPrefs.defaultInstance().advanced.shareHostOrNull()?.let { "http://$it:8798/clip" }
 
     fun enabled() = clipUrl() != null
 
@@ -45,14 +44,17 @@ object ClipSync {
 
     @Volatile private var fromMac: String? = null
 
+    @Volatile private var lastPushed: String? = null
+
+    @Volatile private var lastSyncAt = 0L
+
     @Volatile private var started = false
 
-    private fun token(): String? =
-        try {
-            File(dir, "clipsync.token").readText().trim().ifEmpty { null }
-        } catch (_: Exception) {
-            null
-        } ?: AppPrefs.defaultInstance().advanced.deviceShareToken.getValue().trim().ifEmpty { null }
+    private fun token(): String? = try {
+        File(dir, "clipsync.token").readText().trim().ifEmpty { null }
+    } catch (_: Exception) {
+        null
+    } ?: AppPrefs.defaultInstance().advanced.deviceShareToken.getValue().trim().ifEmpty { null }
 
     fun start(ctx: Context) {
         if (started || !enabled()) return
@@ -68,10 +70,15 @@ object ClipSync {
     /** 剪貼簿監聽通過過濾後呼叫 */
     fun onLocalCopy(text: String) {
         if (!started || !enabled()) return
-        if (text == fromMac) {
-            fromMac = null
+        // 12-22：同一段字 60 秒內只傳一次。vivo 辦公套件也在同步剪貼簿時，Mac 會把同一段字再寫回手機，
+        // 原本只擋第一次，之後每 1.2 秒來回一次（一小時近 3000 次），剪貼簿建議也一直跳回來。
+        val now = System.currentTimeMillis()
+        if ((text == fromMac || text == lastPushed) && now - lastSyncAt < 60_000L) {
+            lastSyncAt = now // 還在來回就繼續擋
             return
         }
+        lastPushed = text
+        lastSyncAt = now
         synchronized(queue) {
             while (queue.size >= MAX_QUEUE) queue.pollFirst()
             queue.offerLast(text)
@@ -134,6 +141,7 @@ object ClipSync {
                     val text = if (o.isNull("text")) null else o.optString("text")
                     if (since >= 0 && !text.isNullOrEmpty()) {
                         fromMac = text
+                        lastSyncAt = System.currentTimeMillis()
                         main.post {
                             try {
                                 clipboardManager.setPrimaryClip(ClipData.newPlainText("Mac", text))

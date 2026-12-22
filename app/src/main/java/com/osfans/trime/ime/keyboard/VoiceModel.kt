@@ -72,10 +72,12 @@ object VoiceModel {
                         finish(ctx)
                         State.Checking
                     }
+
                     DownloadManager.STATUS_FAILED -> {
                         fail(ctx, "下載失敗，再按一次會換一個來源")
                         State.Failed(lastError.orEmpty())
                     }
+
                     else -> State.Loading(
                         (long(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR).coerceAtLeast(0) * 100 / BYTES).toInt(),
                         long(DownloadManager.COLUMN_STATUS).toInt() != DownloadManager.STATUS_RUNNING,
@@ -118,8 +120,10 @@ object VoiceModel {
         prefs(ctx).edit { remove(KEY_ID) }
         lastError = null
         part(ctx).delete()
-        File(ctx.getExternalFilesDir(null), "breeze.bin").delete()
-        File(ctx.filesDir, "breeze.bin").delete()
+        for (name in listOf("breeze.bin", "qwen.gguf", "qwen-mmproj.gguf")) {
+            File(ctx.getExternalFilesDir(null), name).delete()
+            File(ctx.filesDir, name).delete()
+        }
     }
 
     /** Breeze 辨識時約占 1.6GB 記憶體，只在記憶體大的手機試過 */
@@ -186,6 +190,7 @@ object VoiceModel {
             thread {
                 when (state(ctx)) { // 成功的話 state() 會開始核對
                     State.Checking -> while (checking) Thread.sleep(200)
+
                     else -> {}
                 }
                 r.finish()

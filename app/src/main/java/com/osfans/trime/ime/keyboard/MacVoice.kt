@@ -29,12 +29,30 @@ import kotlin.concurrent.thread
  */
 object MacVoice {
     /** 互傳沒開＝null，聲音不離開手機 */
-    private fun server(): String? =
-        com.osfans.trime.data.prefs.AppPrefs.defaultInstance().advanced.shareHostOrNull()?.let { "http://$it:8791/asr" }
+    private fun server(): String? = com.osfans.trime.data.prefs.AppPrefs.defaultInstance().advanced.shareHostOrNull()?.let { "http://$it:8791/asr" }
 
     private const val RATE = 16000
 
     @Volatile private var recording = false
+        set(value) {
+            if (field == value) return
+            field = value
+            main.post { recordingListeners.toList().forEach { it(recording) } }
+        }
+
+    /** 12-23 使用者：錄音中上面的麥克風要變色，停了恢復。只在主執行緒增減和通知 */
+    private val recordingListeners = mutableListOf<(Boolean) -> Unit>()
+
+    /** 登記並馬上告知目前狀態（鍵盤重畫後顏色才不會錯） */
+    fun addRecordingListener(listener: (Boolean) -> Unit) {
+        recordingListeners += listener
+        listener(recording)
+    }
+
+    fun removeRecordingListener(listener: (Boolean) -> Unit) {
+        recordingListeners -= listener
+    }
+
     private var recorder: AudioRecord? = null
     private val pcm = ByteArrayOutputStream()
     private val main by lazy { Handler(Looper.getMainLooper()) }
@@ -97,7 +115,7 @@ object MacVoice {
             fallback()
             return
         }
-        if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             toast(ctx, "鍵盤沒有麥克風權限，先用系統語音")
             log(ctx, "fail 沒有麥克風權限")
             fallback()
@@ -166,7 +184,9 @@ object MacVoice {
                         toast(ctx, "手機辨識失敗，改用系統語音")
                         main.post { fallback() }
                     }
+
                     text.isEmpty() -> toast(ctx, "沒聽到內容")
+
                     else -> main.post { commit(text) }
                 }
                 return@thread
@@ -219,15 +239,46 @@ object MacVoice {
     // 12-15 使用者：斷線時（出門、Mac 睡著）改在手機上用同一個 Breeze 辨識。
     // 模型 breeze.bin（1.6GB）用 adb 放進 App，不走 Syncthing；X200 以 App 身分實測 5.9 秒的句子 4.7 秒全對。
     // 放 App 內部資料夾（files/breeze.bin，adb 先推到 /data/local/tmp 再 run-as cp）；外部資料夾是備用位置
-    private fun localModel(ctx: Context): java.io.File? =
-        listOfNotNull(java.io.File(ctx.filesDir, "breeze.bin"), ctx.getExternalFilesDir(null)?.let { java.io.File(it, "breeze.bin") })
-            .firstOrNull { it.length() > 100_000_000 }
+    private fun modelFile(ctx: Context, name: String): java.io.File? = listOfNotNull(java.io.File(ctx.filesDir, name), ctx.getExternalFilesDir(null)?.let { java.io.File(it, name) })
+        .firstOrNull { it.length() > 100_000_000 }
+
+    private fun breezeModel(ctx: Context) = modelFile(ctx, "breeze.bin")
+
+    /**
+     * 12-22 使用者：家人手機改用大顆 Qwen（Qwen3-ASR 1.7B，2.5GB）。X200 Pro 實測 26 句錯 45 字、Breeze 錯 66 字，短句也比較快。
+     * 兩個模型檔都在、而且是有 i8mm 的新晶片才用；失敗就改用 Breeze。
+     */
+    private fun qwenCommand(ctx: Context): List<String>? {
+        if (!hasI8mm) return null
+        val exe = java.io.File(ctx.applicationInfo.nativeLibraryDir, "libqwencli_i8mm.so").takeIf { it.exists() } ?: return null
+        val model = modelFile(ctx, "qwen.gguf") ?: return null
+        val mmproj = modelFile(ctx, "qwen-mmproj.gguf") ?: return null
+        return listOf(exe.path, model.path, mmproj.path, "6")
+    }
+
+    private fun localModel(ctx: Context): Any? = qwenCommand(ctx) ?: breezeModel(ctx)
+
+    /** 開著的辨識程式；qwen＝輸出要再轉台灣繁體和阿拉伯數字 */
+    private class Engine(val process: Process, val qwen: Boolean) {
+        fun destroy() = process.destroy()
+    }
+
+    /** 錯誤訊息導到檔案；Android 8 以前沒有 redirectError，改用 sh 導 */
+    private fun launch(command: List<String>, err: java.io.File): Process = if (android.os.Build.VERSION.SDK_INT >= 26) {
+        ProcessBuilder(command).redirectError(err).start()
+    } else {
+        ProcessBuilder(listOf("sh", "-c", "exec \"\$@\" 2>\"\$0\"", err.path) + command).start()
+    }
+
+    private fun startEngine(ctx: Context): Engine? = qwenCommand(ctx)?.let {
+        Engine(launch(it, java.io.File(ctx.cacheDir, "qwen.err")), true)
+    } ?: startWhisper(ctx)?.let { Engine(it, false) }
 
     // 12-19 GB子 App 借用本機辨識（LocalAsrProvider）：同一時間只跑一個 whisper（breeze 約 1.6GB，兩個一起跑會把記憶體吃光）
     private val localLock = java.util.concurrent.locks.ReentrantLock()
 
     /** 已經開好、正在載模型、等著收聲音的辨識程式 */
-    private val warm = java.util.concurrent.atomic.AtomicReference<Process?>()
+    private val warm = java.util.concurrent.atomic.AtomicReference<Engine?>()
 
     /**
      * 12-20 載模型約 1.5～2 秒（第一次更久）。一開始錄音就先把辨識程式開起來載模型，講完再把聲音交給它，講完只等辨識。
@@ -238,7 +289,7 @@ object MacVoice {
             try {
                 while (recording && recorder === rec && isLocalBusy()) Thread.sleep(100)
                 if (!recording || recorder !== rec) return@thread
-                val p = startWhisper(ctx) ?: return@thread
+                val p = startEngine(ctx) ?: return@thread
                 warm.getAndSet(p)?.destroy()
                 // 開的這一瞬間錄音剛好結束、又沒人來拿：關掉，不要留一份 1.6GB 在背景
                 if (recorder !== rec && warm.compareAndSet(p, null)) p.destroy()
@@ -263,15 +314,16 @@ object MacVoice {
 
     /** 開辨識程式：聲音從標準輸入給（模型載完才會讀），-ac -1＝照聲音長度自己算（見 tools/whisper-cli-android.sh） */
     private fun startWhisper(ctx: Context): Process? {
-        val model = localModel(ctx) ?: return null
+        val model = breezeModel(ctx) ?: return null
         val dir = ctx.applicationInfo.nativeLibraryDir
         val exe = listOfNotNull(if (hasI8mm) "libwhispercli_i8mm.so" else null, "libwhispercli.so")
             .map { java.io.File(dir, it) }.firstOrNull { it.exists() } ?: return null
-        return ProcessBuilder(
+        val command = listOf(
             exe.path, "-m", model.path, "-l", "zh", "-nt", "-np",
             "-t", "6", "-bs", "1", "-bo", "1", "-nf", "-ac", "-1",
             "-of", "voice", "-", // 沒給 -of 時，從標準輸入收聲音會變成不印字
-        ).redirectError(java.io.File(ctx.cacheDir, "whisper.err")).start()
+        )
+        return launch(command, java.io.File(ctx.cacheDir, "whisper.err"))
     }
 
     fun hasLocalModel(ctx: Context) = localModel(ctx) != null
@@ -306,24 +358,44 @@ object MacVoice {
 
     private fun runLocalUnlocked(ctx: Context, data: ByteArray): String? {
         warm.getAndSet(null)?.let { p ->
-            try {
-                feed(p, data)?.let { return it }
-            } catch (_: java.io.IOException) {
-            }
-            p.destroy()
+            run(p, data)?.let { return it }
             log(ctx, "warm 沒用上，重開一次")
         }
-        return startWhisper(ctx)?.let { feed(it, data) }
+        startEngine(ctx)?.let { p ->
+            run(p, data)?.let { return it }
+            if (!p.qwen) return null
+        }
+        log(ctx, "qwen fail，改用 Breeze")
+        return startWhisper(ctx)?.let { run(Engine(it, false), data) }
+    }
+
+    /** 失敗回 null，程式一定收掉，不留一份模型在記憶體 */
+    private fun run(e: Engine, data: ByteArray): String? = try {
+        feed(e.process, data)?.let { if (e.qwen) VoiceText.fromQwen(it) else it }
+    } catch (_: java.io.IOException) {
+        null
+    } finally {
+        e.destroy()
     }
 
     private fun feed(p: Process, data: ByteArray): String? {
-        p.outputStream.use { it.write(wav(data)) }
-        val out = p.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        if (!p.waitFor(90, java.util.concurrent.TimeUnit.SECONDS)) {
-            p.destroy()
-            return null
+        // readText 要等程式結束才回來，所以卡住時由另一條執行緒到點收掉
+        val limitMs = 45_000L + data.size * 2000L / (RATE * 2)
+        val watchdog = java.util.Timer(true).apply {
+            schedule(
+                object : java.util.TimerTask() {
+                    override fun run() = p.destroy()
+                },
+                limitMs,
+            )
         }
-        if (p.exitValue() != 0) return null
+        val out = try {
+            p.outputStream.use { it.write(wav(data)) }
+            p.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        } finally {
+            watchdog.cancel()
+        }
+        if (p.waitFor() != 0) return null
         return collapseLoops(out.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("[") }.joinToString("").trim())
     }
 
